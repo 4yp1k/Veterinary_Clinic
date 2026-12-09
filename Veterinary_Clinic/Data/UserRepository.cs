@@ -1,107 +1,99 @@
-﻿using OfficeOpenXml;
-using System;
+﻿using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using System.Data.SqlClient;
 using Veterinary_Clinic.Models;
 
 namespace Veterinary_Clinic.Data
 {
     public class UserRepository
     {
-        private static readonly string _basePath = AppDomain.CurrentDomain.BaseDirectory;
-        private readonly string _filePath = Path.Combine(_basePath, "Excel", "Users.xlsx");
-
-        public UserRepository()
-        {
-            EnsureFileAndSheetExist();
-        }
-
-        private void EnsureFileAndSheetExist()
-        {
-            var fileInfo = new FileInfo(_filePath);
-            if (!fileInfo.Exists)
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    var sheet = package.Workbook.Worksheets.Add("Users");
-                    sheet.Cells[1, 1].Value = "Id";
-                    sheet.Cells[1, 2].Value = "Username";
-                    sheet.Cells[1, 3].Value = "Password";
-                    sheet.Cells[1, 4].Value = "Role";
-                    package.Save();
-                }
-
-
-            }
-            else
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    if (package.Workbook.Worksheets["Users"] == null)
-                    {
-                        package.Workbook.Worksheets.Add("Users");
-                        package.Save();
-                    }
-                }
-            }
-        }
-
         public List<User> GetAll()
         {
-            var list = new List<User>();
-            if (!File.Exists(_filePath)) return list;
+            var users = new List<User>();
 
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(
+                @"SELECT Id, Username, [Password], [Role]
+                  FROM dbo.Users", cn))
+            using (var reader = cmd.ExecuteReader())
             {
-                var sheet = package.Workbook.Worksheets["Users"];
-                if (sheet?.Dimension == null) return list;
-
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
+                while (reader.Read())
                 {
-                    list.Add(new User
+                    users.Add(new User
                     {
-                        Id = int.TryParse(sheet.Cells[r, 1].Text, out int id) ? id : 0,
-                        Username = sheet.Cells[r, 2].Text,
-                        Password = sheet.Cells[r, 3].Text,
-                        Role = Enum.TryParse(sheet.Cells[r, 4].Text, out UserRole role) ? role : UserRole.Doctor
+                        Id = reader.GetInt32(0),
+                        Username = reader.GetString(1),
+                        Password = reader.GetString(2),
+                        Role = ParseRole(reader.GetString(3))
                     });
                 }
             }
-            return list;
+
+            return users;
         }
 
         public User Authenticate(string username, string password)
         {
-            return GetAll().FirstOrDefault(u => u.Username == username && u.Password == password);
+            string sql = @"
+                SELECT Id, Username, [Password], [Role]
+                FROM dbo.Users
+                WHERE Username = @username
+                  AND [Password] = @password";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
+            {
+                cmd.Parameters.AddWithValue("@username", username);
+                cmd.Parameters.AddWithValue("@password", password);
+
+                using (var reader = cmd.ExecuteReader())
+                {
+                    if (reader.Read())
+                    {
+                        return new User
+                        {
+                            Id = reader.GetInt32(0),
+                            Username = reader.GetString(1),
+                            Password = reader.GetString(2),
+                            Role = ParseRole(reader.GetString(3))
+                        };
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static UserRole ParseRole(string role)
+        {
+            return string.Equals(
+                role, "Admin",
+                StringComparison.OrdinalIgnoreCase)
+                ? UserRole.Admin
+                : UserRole.Doctor;
         }
 
         public void Add(User user)
         {
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            string sql = @"
+                INSERT INTO dbo.Users
+                    (Username, [Password], [Role])
+                VALUES
+                    (@username, @password, @role);
+
+                SELECT CAST(SCOPE_IDENTITY() AS INT);";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
             {
-                var sheet = package.Workbook.Worksheets["Users"];
-                int newRow = (sheet.Dimension?.Rows ?? 1) + 1;
+                cmd.Parameters.AddWithValue("@username", user.Username);
+                cmd.Parameters.AddWithValue("@password", user.Password);
 
-                int maxId = 0;
-                if (sheet.Dimension != null)
-                {
-                    for (int r = 2; r < newRow; r++)
-                    {
-                        int id = int.TryParse(sheet.Cells[r, 1].Text, out int val) ? val : 0;
-                        if (id > maxId) maxId = id;
-                    }
-                }
-                user.Id = maxId + 1;
+                cmd.Parameters.AddWithValue(
+                    "@role",
+                    user.Role == UserRole.Admin ? "Admin" : "Doctor");
 
-                sheet.Cells[newRow, 1].Value = user.Id;
-                sheet.Cells[newRow, 2].Value = user.Username;
-                sheet.Cells[newRow, 3].Value = user.Password;
-                sheet.Cells[newRow, 4].Value = user.Role.ToString();
-                package.Save();
+                user.Id = (int)cmd.ExecuteScalar();
             }
         }
     }

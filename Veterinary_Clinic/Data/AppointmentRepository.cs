@@ -1,164 +1,164 @@
-﻿using OfficeOpenXml;
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Data.SqlClient;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using Veterinary_Clinic.Models;
 
 namespace Veterinary_Clinic.Data
 {
     public class AppointmentRepository : IRepository<Appointment>
     {
-        private static readonly string _basePath = AppDomain.CurrentDomain.BaseDirectory;
-        private readonly string _filePath = Path.Combine(_basePath, "Excel", "Appointments.xlsx");
-
-        public AppointmentRepository()
-        {
-            EnsureFileAndSheetExist();
-        }
-
-        private void EnsureFileAndSheetExist()
-        {
-            var fileInfo = new FileInfo(_filePath);
-            if (!fileInfo.Exists)
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    var sheet = package.Workbook.Worksheets.Add("Appointments");
-                    sheet.Cells[1, 1].Value = "Id";
-                    sheet.Cells[1, 2].Value = "AnimalId";
-                    sheet.Cells[1, 3].Value = "VeterinarianId";
-                    sheet.Cells[1, 4].Value = "VisitDate";
-                    sheet.Cells[1, 5].Value = "Complaint";
-                    package.Save();
-                }
-            }
-            else
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    if (package.Workbook.Worksheets["Appointments"] == null)
-                    {
-                        package.Workbook.Worksheets.Add("Appointments");
-                        package.Save();
-                    }
-                }
-            }
-        }
+        private const string SelectSql = @"
+            SELECT
+                a.Id, a.VisitDate, a.Complaint,
+                an.Id, an.Name, an.Species, an.Age,
+                o.Id, o.FullName, o.Phone, o.Address,
+                v.Id, v.FullName, v.Specialty, v.IsActive
+            FROM dbo.Appointments a
+            JOIN dbo.Animals an ON an.Id = a.AnimalId
+            JOIN dbo.Owners o ON o.Id = an.OwnerId
+            JOIN dbo.Veterinarians v ON v.Id = a.VeterinarianId";
 
         public List<Appointment> GetAll()
         {
             var list = new List<Appointment>();
-            if (!File.Exists(_filePath)) return list;
 
-            var animalRepo = new AnimalRepository();
-            var animals = animalRepo.GetAll().ToDictionary(a => a.Id, a => a);
-            var vetRepo = new VeterinarianRepository();
-            var vets = vetRepo.GetAll().ToDictionary(v => v.Id, v => v);
-
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(
+                SelectSql + " ORDER BY a.VisitDate DESC", cn))
+            using (var reader = cmd.ExecuteReader())
             {
-                var sheet = package.Workbook.Worksheets["Appointments"];
-                if (sheet?.Dimension == null) return list;
-
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
-                {
-                    int animalId = int.TryParse(sheet.Cells[r, 2].Text, out int aid) ? aid : 0;
-                    int vetId = int.TryParse(sheet.Cells[r, 3].Text, out int vid) ? vid : 0;
-
-                    animals.TryGetValue(animalId, out Animal animal);
-                    vets.TryGetValue(vetId, out Veterinarian vet);
-
-                    list.Add(new Appointment
-                    {
-                        Id = int.TryParse(sheet.Cells[r, 1].Text, out int id) ? id : 0,
-                        Animal = animal,
-                        Doctor = vet,
-                        VisitDate = DateTime.TryParse(sheet.Cells[r, 4].Text, out DateTime dt) ? dt : DateTime.MinValue,
-                        Complaint = sheet.Cells[r, 5].Text
-                    });
-                }
+                while (reader.Read())
+                    list.Add(Map(reader));
             }
+
             return list;
         }
 
-        public void Add(Appointment app)
+        private static Appointment Map(SqlDataReader r)
         {
-            if (app.Animal == null || app.Doctor == null)
-                throw new ArgumentException("Животное и врач обязательны");
-
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            return new Appointment
             {
-                var sheet = package.Workbook.Worksheets["Appointments"];
-                int newRow = (sheet.Dimension?.Rows ?? 1) + 1;
+                Id = r.GetInt32(0),
+                VisitDate = r.GetDateTime(1),
+                Complaint = r.IsDBNull(2) ? null : r.GetString(2),
 
-                int maxId = 0;
-                if (sheet.Dimension != null)
+                Animal = new Animal
                 {
-                    for (int r = 2; r < newRow; r++)
-                    {
-                        int id = int.TryParse(sheet.Cells[r, 1].Text, out int val) ? val : 0;
-                        if (id > maxId) maxId = id;
-                    }
-                }
-                app.Id = maxId + 1;
+                    Id = r.GetInt32(3),
+                    Name = r.GetString(4),
+                    Species = r.GetString(5),
+                    Age = r.GetDateTime(6),
 
-                sheet.Cells[newRow, 1].Value = app.Id;
-                sheet.Cells[newRow, 2].Value = app.Animal.Id;
-                sheet.Cells[newRow, 3].Value = app.Doctor.Id;
-                sheet.Cells[newRow, 4].Value = app.VisitDate.ToString();
-                sheet.Cells[newRow, 5].Value = app.Complaint;
-                package.Save();
+                    Owner = new Owner
+                    {
+                        Id = r.GetInt32(7),
+                        FullName = r.GetString(8),
+                        Phone = r.GetString(9),
+                        Address = r.IsDBNull(10)
+                            ? null : r.GetString(10)
+                    }
+                },
+
+                Doctor = new Veterinarian
+                {
+                    Id = r.GetInt32(11),
+                    FullName = r.GetString(12),
+                    Specialty = r.GetString(13),
+                    IsActive = r.GetBoolean(14)
+                }
+            };
+        }
+
+        public void Add(Appointment appointment)
+        {
+            Validate(appointment);
+
+            string sql = @"
+                INSERT INTO dbo.Appointments
+                    (AnimalId, VeterinarianId, VisitDate, Complaint)
+                VALUES
+                    (@animal, @vet, @date, @complaint);
+
+                SELECT CAST(SCOPE_IDENTITY() AS INT);";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
+            {
+                AddParameters(cmd, appointment);
+
+                appointment.Id = (int)cmd.ExecuteScalar();
             }
         }
 
-        public void Update(Appointment app)
+        public void Update(Appointment appointment)
         {
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
-            {
-                var sheet = package.Workbook.Worksheets["Appointments"];
-                if (sheet?.Dimension == null) return;
+            Validate(appointment);
 
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
-                {
-                    if (int.TryParse(sheet.Cells[r, 1].Text, out int id) && id == app.Id)
-                    {
-                        sheet.Cells[r, 2].Value = app.Animal?.Id;
-                        sheet.Cells[r, 3].Value = app.Doctor?.Id;
-                        sheet.Cells[r, 5].Value = app.Complaint;
-                        package.Save();
-                        return;
-                    }
-                }
+            string sql = @"
+                UPDATE dbo.Appointments
+                SET AnimalId = @animal,
+                    VeterinarianId = @vet,
+                    VisitDate = @date,
+                    Complaint = @complaint
+                WHERE Id = @id";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
+            {
+                AddParameters(cmd, appointment);
+                cmd.Parameters.AddWithValue("@id", appointment.Id);
+
+                cmd.ExecuteNonQuery();
             }
+        }
+
+        private static void Validate(Appointment a)
+        {
+            if (a.Animal == null || a.Doctor == null)
+                throw new ArgumentException(
+                    "Необходимо выбрать животное и ветеринара");
+        }
+
+        private static void AddParameters(
+            SqlCommand cmd, Appointment a)
+        {
+            cmd.Parameters.AddWithValue("@animal", a.Animal.Id);
+            cmd.Parameters.AddWithValue("@vet", a.Doctor.Id);
+
+            cmd.Parameters.Add("@date", SqlDbType.DateTime2)
+                .Value = a.VisitDate;
+
+            cmd.Parameters.Add("@complaint", SqlDbType.NVarChar, 500)
+                .Value = (object)a.Complaint ?? DBNull.Value;
         }
 
         public void Delete(int id)
         {
-            var treatRepo = new TreatmentRepository();
-            var treatments = treatRepo.GetAll().Where(t => t.Appointment?.Id == id).ToList();
-            foreach (var t in treatments)
-                treatRepo.Delete(t.Id);
-
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            using (var cn = DBConnection.OpenConnection())
+            using (var tx = cn.BeginTransaction())
             {
-                var sheet = package.Workbook.Worksheets["Appointments"];
-                if (sheet?.Dimension == null) return;
-
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
+                try
                 {
-                    if (int.TryParse(sheet.Cells[r, 1].Text, out int currentId) && currentId == id)
+                    string sql = @"
+                        DELETE FROM dbo.Treatments
+                        WHERE AppointmentId = @id;
+
+                        DELETE FROM dbo.Appointments
+                        WHERE Id = @id;";
+
+                    using (var cmd = new SqlCommand(sql, cn, tx))
                     {
-                        sheet.DeleteRow(r);
-                        package.Save();
-                        return;
+                        cmd.Parameters.AddWithValue("@id", id);
+                        cmd.ExecuteNonQuery();
                     }
+
+                    tx.Commit();
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
                 }
             }
         }

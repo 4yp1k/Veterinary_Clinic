@@ -1,160 +1,181 @@
-﻿using OfficeOpenXml;
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Data.SqlClient;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using Veterinary_Clinic.Models;
 
 namespace Veterinary_Clinic.Data
 {
     public class TreatmentRepository : IRepository<Treatment>
     {
-        private static readonly string _basePath = AppDomain.CurrentDomain.BaseDirectory;
-        private readonly string _filePath = Path.Combine(_basePath, "Excel", "Treatments.xlsx");
+        private const string SelectSql = @"
+            SELECT
+                t.Id, t.AppointmentId,
+                t.Diagnosis, t.TreatmentPlan,
+                t.DateCreated, t.Cost,
 
-        public TreatmentRepository()
-        {
-            EnsureFileAndSheetExist();
-        }
+                a.VisitDate, a.Complaint,
 
-        private void EnsureFileAndSheetExist()
-        {
-            var fileInfo = new FileInfo(_filePath);
-            if (!fileInfo.Exists)
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    var sheet = package.Workbook.Worksheets.Add("Treatments");
-                    sheet.Cells[1, 1].Value = "Id";
-                    sheet.Cells[1, 2].Value = "AppointmentId";
-                    sheet.Cells[1, 3].Value = "Diagnosis";
-                    sheet.Cells[1, 4].Value = "TreatmentPlan";
-                    sheet.Cells[1, 5].Value = "DateCreated";
-                    sheet.Cells[1, 6].Value = "Cost";
-                    package.Save();
-                }
-            }
-            else
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    if (package.Workbook.Worksheets["Treatments"] == null)
-                    {
-                        package.Workbook.Worksheets.Add("Treatments");
-                        package.Save();
-                    }
-                }
-            }
-        }
+                an.Id, an.Name, an.Species, an.Age,
+
+                o.Id, o.FullName, o.Phone, o.Address,
+
+                v.Id, v.FullName, v.Specialty, v.IsActive
+
+            FROM dbo.Treatments t
+
+            JOIN dbo.Appointments a
+                ON a.Id = t.AppointmentId
+
+            JOIN dbo.Animals an
+                ON an.Id = a.AnimalId
+
+            JOIN dbo.Owners o
+                ON o.Id = an.OwnerId
+
+            JOIN dbo.Veterinarians v
+                ON v.Id = a.VeterinarianId";
 
         public List<Treatment> GetAll()
         {
             var list = new List<Treatment>();
-            if (!File.Exists(_filePath)) return list;
 
-            var appointRepo = new AppointmentRepository();
-            var appointments = appointRepo.GetAll().ToDictionary(a => a.Id, a => a);
-
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(
+                SelectSql + " ORDER BY t.DateCreated DESC", cn))
+            using (var reader = cmd.ExecuteReader())
             {
-                var sheet = package.Workbook.Worksheets["Treatments"];
-                if (sheet?.Dimension == null) return list;
-
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
-                {
-                    int appId = int.TryParse(sheet.Cells[r, 2].Text, out int aid) ? aid : 0;
-                    appointments.TryGetValue(appId, out Appointment app);
-
-                    list.Add(new Treatment
-                    {
-                        Id = int.TryParse(sheet.Cells[r, 1].Text, out int id) ? id : 0,
-                        Appointment = app,
-                        Diagnosis = sheet.Cells[r, 3].Text,
-                        TreatmentPlan = sheet.Cells[r, 4].Text,
-                        DateCreated = DateTime.TryParse(sheet.Cells[r, 5].Text, out DateTime dc) ? dc : DateTime.MinValue,
-                        Cost = int.TryParse(sheet.Cells[r, 6].Text, out int cost) ? cost : 0
-                    });
-                }
+                while (reader.Read())
+                    list.Add(Map(reader));
             }
+
             return list;
+        }
+
+        private static Treatment Map(SqlDataReader r)
+        {
+            var appointment = new Appointment
+            {
+                Id = r.GetInt32(1),
+                VisitDate = r.GetDateTime(6),
+                Complaint = r.IsDBNull(7) ? null : r.GetString(7),
+
+                Animal = new Animal
+                {
+                    Id = r.GetInt32(8),
+                    Name = r.GetString(9),
+                    Species = r.GetString(10),
+                    Age = r.GetDateTime(11),
+
+                    Owner = new Owner
+                    {
+                        Id = r.GetInt32(12),
+                        FullName = r.GetString(13),
+                        Phone = r.GetString(14),
+                        Address = r.IsDBNull(15)
+                            ? null : r.GetString(15)
+                    }
+                },
+
+                Doctor = new Veterinarian
+                {
+                    Id = r.GetInt32(16),
+                    FullName = r.GetString(17),
+                    Specialty = r.GetString(18),
+                    IsActive = r.GetBoolean(19)
+                }
+            };
+
+            return new Treatment
+            {
+                Id = r.GetInt32(0),
+                Appointment = appointment,
+                Diagnosis = r.GetString(2),
+                TreatmentPlan = r.GetString(3),
+                DateCreated = r.GetDateTime(4),
+                Cost = Convert.ToInt32(r.GetDecimal(5))
+            };
         }
 
         public void Add(Treatment treatment)
         {
-            if (treatment.Appointment == null)
-                throw new ArgumentException("Приём не указан");
+            Validate(treatment);
 
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            string sql = @"
+                INSERT INTO dbo.Treatments
+                    (AppointmentId, Diagnosis, TreatmentPlan, Cost)
+                VALUES
+                    (@appointment, @diagnosis, @plan, @cost);
+
+                SELECT CAST(SCOPE_IDENTITY() AS INT);";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
             {
-                var sheet = package.Workbook.Worksheets["Treatments"];
-                int newRow = (sheet.Dimension?.Rows ?? 1) + 1;
+                AddParameters(cmd, treatment);
 
-                int maxId = 0;
-                if (sheet.Dimension != null)
-                {
-                    for (int r = 2; r < newRow; r++)
-                    {
-                        int id = int.TryParse(sheet.Cells[r, 1].Text, out int val) ? val : 0;
-                        if (id > maxId) maxId = id;
-                    }
-                }
-                treatment.Id = maxId + 1;
+                treatment.Id = (int)cmd.ExecuteScalar();
                 treatment.DateCreated = DateTime.Now;
-
-                sheet.Cells[newRow, 1].Value = treatment.Id;
-                sheet.Cells[newRow, 2].Value = treatment.Appointment.Id;
-                sheet.Cells[newRow, 3].Value = treatment.Diagnosis;
-                sheet.Cells[newRow, 4].Value = treatment.TreatmentPlan;
-                sheet.Cells[newRow, 5].Value = treatment.DateCreated.ToString();
-                sheet.Cells[newRow, 6].Value = treatment.Cost;
-                package.Save();
             }
         }
 
         public void Update(Treatment treatment)
         {
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
-            {
-                var sheet = package.Workbook.Worksheets["Treatments"];
-                if (sheet?.Dimension == null) return;
+            Validate(treatment);
 
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
-                {
-                    if (int.TryParse(sheet.Cells[r, 1].Text, out int id) && id == treatment.Id)
-                    {
-                        sheet.Cells[r, 2].Value = treatment.Appointment?.Id;
-                        sheet.Cells[r, 3].Value = treatment.Diagnosis;
-                        sheet.Cells[r, 4].Value = treatment.TreatmentPlan;
-                        sheet.Cells[r, 6].Value = treatment.Cost;
-                        package.Save();
-                        return;
-                    }
-                }
+            string sql = @"
+                UPDATE dbo.Treatments
+                SET AppointmentId = @appointment,
+                    Diagnosis = @diagnosis,
+                    TreatmentPlan = @plan,
+                    Cost = @cost
+                WHERE Id = @id";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
+            {
+                AddParameters(cmd, treatment);
+                cmd.Parameters.AddWithValue("@id", treatment.Id);
+
+                cmd.ExecuteNonQuery();
             }
+        }
+
+        private static void Validate(Treatment t)
+        {
+            if (t.Appointment == null)
+                throw new ArgumentException("Не выбран приём");
+
+            if (t.Cost < 0)
+                throw new ArgumentException("Стоимость не может быть отрицательной");
+        }
+
+        private static void AddParameters(
+            SqlCommand cmd, Treatment t)
+        {
+            cmd.Parameters.AddWithValue(
+                "@appointment", t.Appointment.Id);
+
+            cmd.Parameters.Add("@diagnosis", SqlDbType.NVarChar, 300)
+                .Value = t.Diagnosis;
+
+            cmd.Parameters.Add("@plan", SqlDbType.NVarChar, 1000)
+                .Value = t.TreatmentPlan;
+
+            var cost = cmd.Parameters.Add("@cost", SqlDbType.Decimal);
+            cost.Precision = 10;
+            cost.Scale = 2;
+            cost.Value = (decimal)t.Cost;
         }
 
         public void Delete(int id)
         {
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(
+                "DELETE FROM dbo.Treatments WHERE Id = @id", cn))
             {
-                var sheet = package.Workbook.Worksheets["Treatments"];
-                if (sheet?.Dimension == null) return;
-
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
-                {
-                    if (int.TryParse(sheet.Cells[r, 1].Text, out int currentId) && currentId == id)
-                    {
-                        sheet.DeleteRow(r);
-                        package.Save();
-                        return;
-                    }
-                }
+                cmd.Parameters.AddWithValue("@id", id);
+                cmd.ExecuteNonQuery();
             }
         }
     }

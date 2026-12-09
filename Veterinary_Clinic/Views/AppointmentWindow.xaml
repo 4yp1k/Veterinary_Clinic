@@ -42,7 +42,7 @@
 
             <TextBlock Text="Дата"/>
             <xctk:DateTimePicker x:Name="DatePickerBox" Format="Custom"
-                     FormatString="dd.MM.yyyy HH:mm" Minimum="{x:Static sys:DateTime.Now}"/>
+                     FormatString="dd.MM.yyyy HH:mm"/>
 
             <TextBlock Text="Жалоба"/>
             <TextBox x:Name="ComplaintBox"/>

@@ -1,161 +1,144 @@
-﻿using OfficeOpenXml;
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.Data;
 using System.Data.SqlClient;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 using Veterinary_Clinic.Models;
 
 namespace Veterinary_Clinic.Data
 {
     public class AnimalRepository : IRepository<Animal>
     {
-        private static readonly string _basePath = AppDomain.CurrentDomain.BaseDirectory;
-        private readonly string _filePath = Path.Combine(_basePath, "Excel", "Animals.xlsx");
-
-        public AnimalRepository()
-        {
-            EnsureFileAndSheetExist();
-        }
-
-        private void EnsureFileAndSheetExist()
-        {
-            var fileInfo = new FileInfo(_filePath);
-            if (!fileInfo.Exists)
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    var sheet = package.Workbook.Worksheets.Add("Animals");
-                    sheet.Cells[1, 1].Value = "Id";
-                    sheet.Cells[1, 2].Value = "Name";
-                    sheet.Cells[1, 3].Value = "Species";
-                    sheet.Cells[1, 4].Value = "Age";
-                    sheet.Cells[1, 5].Value = "OwnerId";
-                    package.Save();
-                }
-            }
-            else
-            {
-                using (var package = new ExcelPackage(fileInfo))
-                {
-                    if (package.Workbook.Worksheets["Animals"] == null)
-                    {
-                        package.Workbook.Worksheets.Add("Animals");
-                        package.Save();
-                    }
-                }
-            }
-        }
-
         public List<Animal> GetAll()
         {
             var animals = new List<Animal>();
-            if (!File.Exists(_filePath)) return animals;
 
-            var ownerRepo = new OwnerRepository();
-            var owners = ownerRepo.GetAll();
-            var ownerDict = owners.ToDictionary(o => o.Id, o => o);
+            string sql = @"
+                SELECT
+                    a.Id, a.Name, a.Species, a.Age,
+                    o.Id, o.FullName, o.Phone, o.Address
+                FROM dbo.Animals a
+                INNER JOIN dbo.Owners o
+                    ON o.Id = a.OwnerId
+                ORDER BY a.Name";
 
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
+            using (var reader = cmd.ExecuteReader())
             {
-                var sheet = package.Workbook.Worksheets["Animals"];
-                if (sheet?.Dimension == null) return animals;
-
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
+                while (reader.Read())
                 {
-                    int ownerId = int.TryParse(sheet.Cells[r, 5].Text, out int oid) ? oid : 0;
-                    ownerDict.TryGetValue(ownerId, out Owner owner);
-
                     animals.Add(new Animal
                     {
-                        Id = int.TryParse(sheet.Cells[r, 1].Text, out int id) ? id : 0,
-                        Name = sheet.Cells[r, 2].Text,
-                        Species = sheet.Cells[r, 3].Text,
-                        Age = DateTime.TryParse(sheet.Cells[r, 4].Text, out DateTime age) ? age : DateTime.MinValue,
-                        Owner = owner
+                        Id = reader.GetInt32(0),
+                        Name = reader.GetString(1),
+                        Species = reader.GetString(2),
+                        Age = reader.GetDateTime(3),
+
+                        Owner = new Owner
+                        {
+                            Id = reader.GetInt32(4),
+                            FullName = reader.GetString(5),
+                            Phone = reader.GetString(6),
+                            Address = reader.IsDBNull(7)
+                                ? null : reader.GetString(7)
+                        }
                     });
                 }
             }
+
             return animals;
         }
 
         public void Add(Animal animal)
         {
             if (animal.Owner == null)
-                throw new ArgumentException("Владелец не указан");
+                throw new ArgumentException("Не указан владелец животного");
 
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            string sql = @"
+                INSERT INTO dbo.Animals
+                    (Name, Species, Age, OwnerId)
+                VALUES
+                    (@name, @species, @age, @owner);
+                SELECT CAST(SCOPE_IDENTITY() AS INT);";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
             {
-                var sheet = package.Workbook.Worksheets["Animals"];
-                int newRow = (sheet.Dimension?.Rows ?? 1) + 1;
+                AddParameters(cmd, animal);
 
-                int maxId = 0;
-                if (sheet.Dimension != null)
-                {
-                    for (int r = 2; r < newRow; r++)
-                    {
-                        int id = int.TryParse(sheet.Cells[r, 1].Text, out int val) ? val : 0;
-                        if (id > maxId) maxId = id;
-                    }
-                }
-                animal.Id = maxId + 1;
-
-                sheet.Cells[newRow, 1].Value = animal.Id;
-                sheet.Cells[newRow, 2].Value = animal.Name;
-                sheet.Cells[newRow, 3].Value = animal.Species;
-                sheet.Cells[newRow, 4].Value = animal.Age.ToString();
-                sheet.Cells[newRow, 5].Value = animal.Owner.Id;
-                package.Save();
+                animal.Id = (int)cmd.ExecuteScalar();
             }
         }
 
         public void Update(Animal animal)
         {
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
-            {
-                var sheet = package.Workbook.Worksheets["Animals"];
-                if (sheet?.Dimension == null) return;
+            if (animal.Owner == null)
+                throw new ArgumentException("Не указан владелец животного");
 
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
-                {
-                    if (int.TryParse(sheet.Cells[r, 1].Text, out int id) && id == animal.Id)
-                    {
-                        sheet.Cells[r, 2].Value = animal.Name;
-                        sheet.Cells[r, 3].Value = animal.Species;
-                        sheet.Cells[r, 4].Value = animal.Age.ToString();
-                        sheet.Cells[r, 5].Value = animal.Owner?.Id;
-                        package.Save();
-                        return;
-                    }
-                }
+            string sql = @"
+                UPDATE dbo.Animals
+                SET Name = @name,
+                    Species = @species,
+                    Age = @age,
+                    OwnerId = @owner
+                WHERE Id = @id";
+
+            using (var cn = DBConnection.OpenConnection())
+            using (var cmd = new SqlCommand(sql, cn))
+            {
+                AddParameters(cmd, animal);
+                cmd.Parameters.AddWithValue("@id", animal.Id);
+
+                cmd.ExecuteNonQuery();
             }
+        }
+
+        private void AddParameters(SqlCommand cmd, Animal animal)
+        {
+            cmd.Parameters.Add("@name", SqlDbType.NVarChar, 100)
+                .Value = animal.Name;
+
+            cmd.Parameters.Add("@species", SqlDbType.NVarChar, 80)
+                .Value = animal.Species;
+
+            cmd.Parameters.Add("@age", SqlDbType.Date)
+                .Value = animal.Age.Date;
+
+            cmd.Parameters.AddWithValue("@owner", animal.Owner.Id);
         }
 
         public void Delete(int id)
         {
-            var appointRepo = new AppointmentRepository();
-            var appointments = appointRepo.GetAll().Where(a => a.Animal?.Id == id).ToList();
-            foreach (var app in appointments)
-                appointRepo.Delete(app.Id);
-
-            using (var package = new ExcelPackage(new FileInfo(_filePath)))
+            using (var cn = DBConnection.OpenConnection())
+            using (var tx = cn.BeginTransaction())
             {
-                var sheet = package.Workbook.Worksheets["Animals"];
-                if (sheet?.Dimension == null) return;
-
-                int rows = sheet.Dimension.Rows;
-                for (int r = 2; r <= rows; r++)
+                try
                 {
-                    if (int.TryParse(sheet.Cells[r, 1].Text, out int currentId) && currentId == id)
+                    string sql = @"
+                        DELETE t
+                        FROM dbo.Treatments t
+                        JOIN dbo.Appointments a
+                            ON a.Id = t.AppointmentId
+                        WHERE a.AnimalId = @id;
+
+                        DELETE FROM dbo.Appointments
+                        WHERE AnimalId = @id;
+
+                        DELETE FROM dbo.Animals
+                        WHERE Id = @id;";
+
+                    using (var cmd = new SqlCommand(sql, cn, tx))
                     {
-                        sheet.DeleteRow(r);
-                        package.Save();
-                        return;
+                        cmd.Parameters.AddWithValue("@id", id);
+                        cmd.ExecuteNonQuery();
                     }
+
+                    tx.Commit();
+                }
+                catch
+                {
+                    tx.Rollback();
+                    throw;
                 }
             }
         }
